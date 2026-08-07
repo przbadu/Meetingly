@@ -172,7 +172,17 @@ public final class RecordingCoordinator: @unchecked Sendable {
                         $0.asSegment(meetingId: meetingID, engine: engine.id)
                     }
                     if !segments.isEmpty {
-                        try? store.appendSegments(meetingId: meetingID, segments: segments)
+                        // Never silent: losing transcript text is exactly the failure a
+                        // user cannot detect for themselves.
+                        do {
+                            try store.appendSegments(meetingId: meetingID, segments: segments)
+                        } catch {
+                            Log.error(
+                                .transcription,
+                                "live transcript write failed, \(segments.count) segments lost: \(error)")
+                            self.onWarning?(
+                                "Some transcript lines could not be saved. The recording is unaffected and can be transcribed again afterwards.")
+                        }
                     }
                     self.onLiveTranscript?(segments, update.provisional)
                 }
@@ -262,7 +272,11 @@ public final class RecordingCoordinator: @unchecked Sendable {
             let engineID = await transcriber.engineIdentifier()
             if !tail.isEmpty {
                 let segments = tail.map { $0.asSegment(meetingId: meetingID, engine: engineID) }
-                try? store.appendSegments(meetingId: meetingID, segments: segments)
+                do {
+                    try store.appendSegments(meetingId: meetingID, segments: segments)
+                } catch {
+                    Log.error(.transcription, "final transcript write failed: \(error)")
+                }
             }
             liveSegmentCount = ((try? store.segments(meetingId: meetingID)) ?? []).count
         }

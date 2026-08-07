@@ -1,3 +1,4 @@
+import GRDB
 import XCTest
 
 @testable import MeetinglyCore
@@ -280,5 +281,52 @@ final class RealWorldDetectionTests: XCTestCase {
         // FR-5: the exclusion list is user-editable in both directions.
         let policy = DetectionPolicy(denylistExceptions: ["com.granola.app"])
         XCTAssertTrue(policy.decide(bundleID: "com.granola.app").shouldPrompt)
+    }
+}
+
+final class DatabaseHardeningTests: XCTestCase {
+
+    func testTheDatabaseUsesWalSoAReaderCannotBreakTheRecorder() throws {
+        // In rollback-journal mode a single concurrent reader makes the recorder's next
+        // transcript write fail instantly, and that write path cannot surface an error
+        // the user would notice. WAL is what makes a reader harmless.
+        try TestFixtures.withTemporarySupportDirectory { directory in
+            let url = directory.appendingPathComponent("wal-check.sqlite")
+            let queue = try MeetinglyDatabase.makeQueue(at: url)
+            let mode = try queue.read { db in
+                try String.fetchOne(db, sql: "PRAGMA journal_mode")
+            }
+            XCTAssertEqual(mode?.lowercased(), "wal")
+        }
+    }
+
+    func testWritesWaitOnALockedDatabaseRatherThanFailingInstantly() throws {
+        // GRDB fails immediately by default. A recording writes every few seconds and
+        // must not lose a transcript line to a moment of contention.
+        let config = MeetinglyDatabase.makeConfiguration()
+        guard case .timeout(let seconds) = config.busyMode else {
+            return XCTFail("expected a busy timeout, got \(config.busyMode)")
+        }
+        XCTAssertGreaterThanOrEqual(seconds, 1)
+    }
+
+    func testConcurrentReaderDoesNotBlockAppendingSegments() throws {
+        // The concrete scenario: something reads the library while a meeting records.
+        try TestFixtures.withTemporarySupportDirectory { directory in
+            let url = directory.appendingPathComponent("concurrent.sqlite")
+            let store = try MeetingStore(url: url)
+            let meeting = TestFixtures.meeting()
+            try store.save(meeting)
+
+            let reader = try MeetingStore(url: url)
+            _ = try reader.allMeetings()
+
+            // A second connection open and having read must not stop the write.
+            XCTAssertNoThrow(
+                try store.appendSegments(
+                    meetingId: meeting.id,
+                    segments: TestFixtures.segments(meetingID: meeting.id, count: 3)))
+            XCTAssertEqual(try reader.segments(meetingId: meeting.id).count, 3)
+        }
     }
 }

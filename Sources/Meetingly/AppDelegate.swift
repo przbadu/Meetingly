@@ -21,6 +21,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     nonisolated static func main() {
         // The headless harness runs the real pipeline without ever showing UI.
+        if CommandLine.arguments.contains("--calendar-probe") {
+            let semaphore = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var code: Int32 = 1
+            Task.detached {
+                code = await CalendarProbe.run(
+                    requestAccess: CommandLine.arguments.contains("--request"))
+                semaphore.signal()
+            }
+            semaphore.wait()
+            exit(code)
+        }
+
         if let options = SelfTest.parse(Array(CommandLine.arguments.dropFirst())) {
             let semaphore = DispatchSemaphore(value: 0)
             nonisolated(unsafe) var code: Int32 = 1

@@ -280,14 +280,15 @@ final class AppEnvironment: ObservableObject {
             }
             stopRecording(reason: "\(DetectionPolicy.displayName(for: bundleID)) ended")
 
-        case .meetingSwitched(let from, _, let appName, let processObjectID):
+        case .meetingSwitched(let from, let to, let appName, let processObjectID):
             if coordinator.isRecording, coordinator.currentMeeting?.sourceApp == from {
                 stopRecording(reason: "\(DetectionPolicy.displayName(for: from)) ended")
             }
-            presentPrompt(
-                bundleID: DetectionPolicy.knownMeetingApps.first { $0.value == appName }?.key ?? appName,
-                appName: appName,
-                processObjectID: processObjectID)
+            // The event already carries the new app's bundle identifier. Deriving it
+            // back from the display name instead loses it entirely for unrecognized
+            // apps and picks arbitrarily when two identifiers share a name, which then
+            // breaks both tap targeting and the meeting's recorded source app.
+            presentPrompt(bundleID: to, appName: appName, processObjectID: processObjectID)
         }
     }
 
