@@ -118,10 +118,49 @@ public final class Preferences: @unchecked Sendable {
         set { setValue(Keys.detectionDebounce, newValue) }
     }
 
-    /// FR-8: calendar titling, off by default.
-    public var calendarTitlingEnabled: Bool {
+    /// FR-8 in v1 titled meetings from the calendar. v2 widens this to the upcoming
+    /// list and the Join action, so the key is read under a clearer name while the
+    /// stored key stays put - renaming it would silently reset the preference for
+    /// anyone who had already enabled it.
+    public var calendarEnabled: Bool {
         get { value(Keys.calendarTitling, false) }
         set { setValue(Keys.calendarTitling, newValue) }
+    }
+
+    /// Kept as the v1 spelling so existing call sites and tests read unchanged.
+    public var calendarTitlingEnabled: Bool {
+        get { calendarEnabled }
+        set { calendarEnabled = newValue }
+    }
+
+    /// How far ahead the upcoming list looks, in hours.
+    public var calendarLookAheadHours: Int {
+        get { value(Keys.calendarLookAhead, 12) }
+        set { setValue(Keys.calendarLookAhead, newValue) }
+    }
+
+    /// Calendars the user does not want meetings from, by title.
+    public var excludedCalendarTitles: [String] {
+        get { value(Keys.excludedCalendars, []) }
+        set { setValue(Keys.excludedCalendars, newValue) }
+    }
+
+    /// Whether a notification is posted shortly before a calendar meeting starts.
+    public var preMeetingPromptEnabled: Bool {
+        get { value(Keys.preMeetingPrompt, true) }
+        set { setValue(Keys.preMeetingPrompt, newValue) }
+    }
+
+    /// Solo blocks with no conferencing link are focus time for most people, but some
+    /// users do record them.
+    public var hideSoloCalendarEvents: Bool {
+        get { value(Keys.hideSoloEvents, true) }
+        set { setValue(Keys.hideSoloEvents, newValue) }
+    }
+
+    public var hideDeclinedCalendarEvents: Bool {
+        get { value(Keys.hideDeclined, true) }
+        set { setValue(Keys.hideDeclined, newValue) }
     }
 
     // MARK: - Transcription
@@ -238,6 +277,11 @@ public final class Preferences: @unchecked Sendable {
         public static let endGrace = "detection.endGraceSeconds"
         public static let detectionDebounce = "detection.debounceSeconds"
         public static let calendarTitling = "detection.calendarTitling"
+        public static let calendarLookAhead = "calendar.lookAheadHours"
+        public static let excludedCalendars = "calendar.excludedTitles"
+        public static let preMeetingPrompt = "calendar.preMeetingPrompt"
+        public static let hideSoloEvents = "calendar.hideSoloEvents"
+        public static let hideDeclined = "calendar.hideDeclined"
         public static let engineID = "transcription.engine"
         public static let forcedLanguage = "transcription.language"
         public static let liveTranscription = "transcription.live"

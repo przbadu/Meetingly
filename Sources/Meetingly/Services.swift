@@ -86,7 +86,16 @@ final class NotificationCenterService: NSObject, UNUserNotificationCenterDelegat
         static let record = "MEETINGLY_RECORD"
         static let dismiss = "MEETINGLY_DISMISS"
         static let category = "MEETINGLY_DETECTED"
+        /// The pre-meeting offer, which is a different decision from the mid-call one:
+        /// it can open the call as well as record it.
+        static let joinAndRecord = "MEETINGLY_JOIN_RECORD"
+        static let recordOnly = "MEETINGLY_RECORD_ONLY"
+        static let upcomingCategory = "MEETINGLY_UPCOMING"
     }
+
+    /// Called when the user accepts a pre-meeting offer. The bool is whether they also
+    /// want the conferencing link opened.
+    var onJoinUpcoming: ((String, Bool) -> Void)?
 
     /// Set by the app delegate so notification taps reach the UI.
     var onRecordTapped: ((String) -> Void)?
@@ -111,7 +120,18 @@ final class NotificationCenterService: NSObject, UNUserNotificationCenterDelegat
             actions: [record, dismiss],
             intentIdentifiers: [],
             options: [])
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+
+        let joinAndRecord = UNNotificationAction(
+            identifier: Action.joinAndRecord, title: "Join and Record", options: [.foreground])
+        let recordOnly = UNNotificationAction(
+            identifier: Action.recordOnly, title: "Record only", options: [.foreground])
+        let upcoming = UNNotificationCategory(
+            identifier: Action.upcomingCategory,
+            actions: [joinAndRecord, recordOnly, dismiss],
+            intentIdentifiers: [],
+            options: [])
+
+        UNUserNotificationCenter.current().setNotificationCategories([category, upcoming])
     }
 
     func refreshAuthorization() {
@@ -174,6 +194,21 @@ final class NotificationCenterService: NSObject, UNUserNotificationCenterDelegat
             userInfo: ["meetingID": meetingID])
     }
 
+    /// FR-65: the offer that arrives before the microphone goes live.
+    func postMeetingStartingSoon(title: String, relative: String, meetingID: String, canJoin: Bool) {
+        post(
+            identifier: "upcoming-\(meetingID)",
+            title: "\(title) starts \(relative.lowercased())",
+            body: canJoin ? "Join and record it?" : "Record it?",
+            category: Action.upcomingCategory,
+            userInfo: ["upcomingMeetingID": meetingID, "canJoin": canJoin])
+    }
+
+    func withdrawUpcoming(meetingID: String) {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(
+            withIdentifiers: ["upcoming-\(meetingID)"])
+    }
+
     func postRecordingStopped(reason: String) {
         post(identifier: "stopped-\(UUID().uuidString)", title: "Recording stopped", body: reason)
     }
@@ -200,11 +235,18 @@ final class NotificationCenterService: NSObject, UNUserNotificationCenterDelegat
         switch response.actionIdentifier {
         case Action.record:
             if let detectionID = info["detectionID"] as? String { onRecordTapped?(detectionID) }
+        case Action.joinAndRecord:
+            if let id = info["upcomingMeetingID"] as? String { onJoinUpcoming?(id, true) }
+        case Action.recordOnly:
+            if let id = info["upcomingMeetingID"] as? String { onJoinUpcoming?(id, false) }
         case Action.dismiss:
             break
         default:
             if let meetingID = info["meetingID"] as? String { onOpenMeeting?(meetingID) }
             if let detectionID = info["detectionID"] as? String { onRecordTapped?(detectionID) }
+            if let id = info["upcomingMeetingID"] as? String {
+                onJoinUpcoming?(id, info["canJoin"] as? Bool ?? false)
+            }
         }
     }
 }

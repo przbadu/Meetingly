@@ -38,7 +38,7 @@ public enum PermissionKind: String, CaseIterable, Sendable {
         case .notifications:
             return "Meetingly posts a notification when it notices a meeting starting, so you can start recording with one click, and another when a summary is ready. You can always start recording from the menu bar instead."
         case .calendar:
-            return "With calendar access, Meetingly titles meetings after the matching event and can include attendee names in the summary. Calendar data never leaves this Mac, and recording works exactly the same without it."
+            return "With calendar access, Meetingly shows your upcoming meetings, lets you start one with a single click, and titles the recording after the event. It reads events only on this Mac and adds no network request of its own - if you have a Google or Exchange account in System Settings, macOS is already syncing it either way. To find a join link it also reads the event's URL, location, and notes; those are used to extract the link and are never stored, logged, indexed, or sent to a summarization provider."
         }
     }
 
@@ -53,7 +53,7 @@ public enum PermissionKind: String, CaseIterable, Sendable {
         case .notifications:
             return "Meetingly won't nudge you when a meeting starts. The menu bar still shows everything, and recording still works."
         case .calendar:
-            return "Meetings are titled from the app and time instead, like \"Zoom - Aug 7, 10:02\"."
+            return "There is no upcoming list and no one-click start. Detection still works, and meetings are titled from the app and time instead, like \"Zoom - Aug 7, 10:02\"."
         }
     }
 

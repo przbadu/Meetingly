@@ -212,6 +212,12 @@ struct DetectionPane: View {
     @State private var grace: Double = 30
     @State private var neverAsk: [String] = []
     @State private var newApp = ""
+    @State private var preMeetingPrompt = true
+    @State private var lookAheadHours = 12
+    @State private var hideDeclined = true
+    @State private var hideSolo = true
+    @State private var excludedCalendars: [String] = []
+    @State private var calendarTitles: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -274,29 +280,88 @@ struct DetectionPane: View {
             }
 
             SettingsSection("Calendar") {
-                // FR-8: off by default, requested in context.
-                Toggle("Title meetings after the matching calendar event", isOn: $calendarTitling)
+                // FR-56: off by default, requested in context. v2 widens this from
+                // titling to the upcoming list and the Join action.
+                Toggle("Show my upcoming meetings", isOn: $calendarTitling)
                     .onChange(of: calendarTitling) { _, newValue in
-                        environment.preferences.calendarTitlingEnabled = newValue
+                        environment.preferences.calendarEnabled = newValue
                         if newValue, !environment.calendar.isAuthorized {
                             Task {
                                 let granted = await environment.calendar.requestAccess()
                                 if !granted {
                                     calendarTitling = false
-                                    environment.preferences.calendarTitlingEnabled = false
+                                    environment.preferences.calendarEnabled = false
                                 }
                             }
                         }
                     }
-                Text("Reads your local calendar to prefill the title and attendee names. Calendar data never leaves this Mac and never triggers or gates recording.")
+                Text("Meetingly reads your calendar only on this Mac. It is never sent to Meetingly or to anyone else, and it adds no network request of its own - if you have a Google or Exchange account in System Settings, macOS is already syncing it whether Meetingly is installed or not.")
                     .settingsCaption()
+
+                if calendarTitling {
+                    Toggle("Offer to record just before a meeting starts", isOn: $preMeetingPrompt)
+                        .onChange(of: preMeetingPrompt) { _, newValue in
+                            environment.preferences.preMeetingPromptEnabled = newValue
+                        }
+                    Text("A notification a few minutes ahead, while you still have attention to spare. Meetingly still records nothing until you say so and until the call actually starts.")
+                        .settingsCaption()
+
+                    Picker("Look ahead", selection: $lookAheadHours) {
+                        Text("4 hours").tag(4)
+                        Text("12 hours").tag(12)
+                        Text("24 hours").tag(24)
+                    }
+                    .onChange(of: lookAheadHours) { _, newValue in
+                        environment.preferences.calendarLookAheadHours = newValue
+                    }
+
+                    Toggle("Hide meetings you declined", isOn: $hideDeclined)
+                        .onChange(of: hideDeclined) { _, newValue in
+                            environment.preferences.hideDeclinedCalendarEvents = newValue
+                        }
+                    Toggle("Hide solo blocks with no join link", isOn: $hideSolo)
+                        .onChange(of: hideSolo) { _, newValue in
+                            environment.preferences.hideSoloCalendarEvents = newValue
+                        }
+                    Text("Focus time and personal blocks would otherwise fill the list.")
+                        .settingsCaption()
+
+                    if !calendarTitles.isEmpty {
+                        Text("Calendars to ignore")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.top, 4)
+                        ForEach(calendarTitles, id: \.self) { title in
+                            Toggle(
+                                title,
+                                isOn: Binding(
+                                    get: { !excludedCalendars.contains(title) },
+                                    set: { include in
+                                        if include {
+                                            excludedCalendars.removeAll { $0 == title }
+                                        } else if !excludedCalendars.contains(title) {
+                                            excludedCalendars.append(title)
+                                        }
+                                        environment.preferences.excludedCalendarTitles = excludedCalendars
+                                    }))
+                        }
+                    }
+                }
             }
         }
         .onAppear {
             detectionEnabled = environment.preferences.detectionEnabled
-            calendarTitling = environment.preferences.calendarTitlingEnabled
+            calendarTitling = environment.preferences.calendarEnabled
             grace = environment.preferences.endGracePeriodSeconds
             neverAsk = environment.preferences.neverAskApps
+            preMeetingPrompt = environment.preferences.preMeetingPromptEnabled
+            lookAheadHours = environment.preferences.calendarLookAheadHours
+            hideDeclined = environment.preferences.hideDeclinedCalendarEvents
+            hideSolo = environment.preferences.hideSoloCalendarEvents
+            excludedCalendars = environment.preferences.excludedCalendarTitles
+            Task {
+                let titles = await environment.calendarProvider.calendarTitles()
+                await MainActor.run { calendarTitles = titles }
+            }
         }
     }
 }
