@@ -554,6 +554,12 @@ final class AppEnvironment: ObservableObject {
     // MARK: - Preference reactions
 
     private func preferencesChanged(_ key: String) {
+        // `Preferences` is a plain store, so views that read it directly have no reason
+        // to re-render on their own. Republishing here keeps every such view honest -
+        // without it a control bound straight to a preference updates the stored value
+        // but looks dead on screen.
+        objectWillChange.send()
+
         switch key {
         case Preferences.Keys.detectionEnabled,
             Preferences.Keys.neverAskApps,

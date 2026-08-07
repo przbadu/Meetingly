@@ -58,6 +58,10 @@ struct OnboardingView: View {
     let onFinish: () -> Void
     @EnvironmentObject private var environment: AppEnvironment
     @State private var step: Step = .welcome
+    /// Mirrors the stored preference. `Preferences` is a plain store rather than an
+    /// observable object, so a Binding straight into it would update the value without
+    /// ever re-rendering - the checkbox would look dead and Continue would stay disabled.
+    @State private var consentAcknowledged = false
 
     enum Step: Int, CaseIterable {
         case welcome, disclosure, microphone, systemAudio, notifications, model, summarization, done
@@ -91,6 +95,9 @@ struct OnboardingView: View {
             footer
         }
         .frame(width: 620, height: 560)
+        .onAppear {
+            consentAcknowledged = environment.preferences.hasAcknowledgedConsentDisclosure
+        }
     }
 
     private var progressBar: some View {
@@ -168,10 +175,13 @@ struct OnboardingView: View {
 
             Toggle(
                 "I understand that obtaining any required consent is my responsibility",
-                isOn: Binding(
-                    get: { environment.preferences.hasAcknowledgedConsentDisclosure },
-                    set: { environment.preferences.hasAcknowledgedConsentDisclosure = $0 }))
-                .padding(.top, 6)
+                isOn: $consentAcknowledged
+            )
+            .toggleStyle(.checkbox)
+            .padding(.top, 6)
+            .onChange(of: consentAcknowledged) { _, newValue in
+                environment.preferences.hasAcknowledgedConsentDisclosure = newValue
+            }
         }
     }
 
@@ -319,7 +329,7 @@ struct OnboardingView: View {
                 if step == .done { onFinish() } else { advance(1) }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(step == .disclosure && !environment.preferences.hasAcknowledgedConsentDisclosure)
+            .disabled(step == .disclosure && !consentAcknowledged)
         }
         .padding(20)
     }
@@ -369,6 +379,7 @@ struct SummarizationSetupInline: View {
     @State private var detected: [(ProviderPreset, [String])] = []
     @State private var isSearching = true
     @State private var chosenModel = ""
+    @State private var configured: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -390,6 +401,7 @@ struct SummarizationSetupInline: View {
                     Button("Use \(first.0.displayName)") {
                         environment.preferences.summarizationBaseURL = first.0.baseURL
                         environment.preferences.summarizationModel = chosenModel
+                        configured = chosenModel
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -401,15 +413,16 @@ struct SummarizationSetupInline: View {
                 }
             }
 
-            if environment.preferences.isSummarizationConfigured {
-                Label(
-                    "Configured: \(environment.preferences.summarizationModel)",
-                    systemImage: "checkmark.seal.fill"
-                )
-                .foregroundStyle(.green)
+            if let configured {
+                Label("Configured: \(configured)", systemImage: "checkmark.seal.fill")
+                    .foregroundStyle(.green)
             }
         }
-        .task { await detect() }
+        .task {
+            configured = environment.preferences.isSummarizationConfigured
+                ? environment.preferences.summarizationModel : nil
+            await detect()
+        }
     }
 
     private func detect() async {

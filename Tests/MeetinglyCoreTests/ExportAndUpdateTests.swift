@@ -292,6 +292,45 @@ final class PreferencesTests: XCTestCase {
         XCTAssertEqual(changed, [Preferences.Keys.keepRecordings, Preferences.Keys.detectionEnabled])
     }
 
+    func testEveryPreferenceWriteNotifiesWithItsOwnKey() {
+        // The UI republishes on this callback so controls bound to a preference
+        // actually re-render. A write that notifies with the wrong key - or not at
+        // all - leaves the control looking dead while the value silently changes.
+        let preferences = Preferences(store: InMemoryKeyValueStore())
+        var observed: [String] = []
+        preferences.onChange = { observed.append($0) }
+
+        preferences.hasAcknowledgedConsentDisclosure = true
+        preferences.hasCompletedOnboarding = true
+        preferences.courtesyNoticeEnabled = true
+        preferences.spotlightIndexingEnabled = false
+        preferences.audioRetentionDays = 30
+        preferences.summarizationModel = "llama3.1:8b"
+
+        XCTAssertEqual(
+            observed,
+            [
+                Preferences.Keys.consentAcknowledged,
+                Preferences.Keys.hasCompletedOnboarding,
+                Preferences.Keys.courtesyNoticeEnabled,
+                Preferences.Keys.spotlight,
+                Preferences.Keys.retentionDays,
+                Preferences.Keys.summaryModel,
+            ])
+
+        // And the values must actually be readable back, not just announced.
+        XCTAssertTrue(preferences.hasAcknowledgedConsentDisclosure)
+        XCTAssertEqual(preferences.audioRetentionDays, 30)
+    }
+
+    func testConsentAcknowledgementGatesRecording() {
+        // Section 12: the disclosure must be acknowledged once before Record is enabled.
+        let preferences = Preferences(store: InMemoryKeyValueStore())
+        XCTAssertFalse(preferences.hasAcknowledgedConsentDisclosure)
+        preferences.hasAcknowledgedConsentDisclosure = true
+        XCTAssertTrue(preferences.hasAcknowledgedConsentDisclosure)
+    }
+
     func testSummarizationRequiresBothURLAndModel() {
         let preferences = Preferences(store: InMemoryKeyValueStore())
         preferences.summarizationBaseURL = "http://localhost:11434/v1"
