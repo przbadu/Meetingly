@@ -229,13 +229,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        if let arm = environment.arm, arm.isLive() {
+        // A pending arm is still an arm: it is shown, and cancellable, even though it
+        // is not yet listening for the microphone.
+        if let arm = environment.arm, arm.isLive() || arm.isPending() {
             let header = NSMenuItem(
                 title: "Armed: \(arm.meeting.title)", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
+
             let waiting = NSMenuItem(
-                title: "Recording starts when the call does", action: nil, keyEquivalent: "")
+                title: arm.isPending()
+                    ? "Starts recording from \(arm.meeting.relativeLabel())"
+                    : "Recording starts when the call does",
+                action: nil, keyEquivalent: "")
             waiting.isEnabled = false
             menu.addItem(waiting)
             menu.addItem(item("Cancel", #selector(cancelArm), key: ""))

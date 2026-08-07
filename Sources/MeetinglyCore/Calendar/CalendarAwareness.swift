@@ -10,35 +10,53 @@ import Foundation
 public struct MeetingArm: Sendable, Equatable {
     public var meeting: UpcomingMeeting
     public var armedAt: Date
+    /// Before this, the arm is a stated intention but does not adopt microphone
+    /// activity. Arming an hour early must not mean an hour in which any unrelated
+    /// call is silently captured.
+    public var activeFrom: Date
     /// After this, the arm stops adopting microphone activity on its own and downgrades
     /// to an offer in the menu. Without an upper bound an arm left running all day
     /// would silently adopt an unrelated call hours later.
     public var expiresAt: Date
 
-    public init(meeting: UpcomingMeeting, armedAt: Date, expiresAt: Date) {
+    /// How far ahead of the scheduled start an early arm begins listening.
+    public static let leadIn: TimeInterval = 15 * 60
+    /// How long past the scheduled start an arm keeps listening.
+    public static let tail: TimeInterval = 10 * 60
+
+    public init(meeting: UpcomingMeeting, armedAt: Date, activeFrom: Date, expiresAt: Date) {
         self.meeting = meeting
         self.armedAt = armedAt
+        self.activeFrom = activeFrom
         self.expiresAt = expiresAt
     }
 
     /// The window in which the arm may adopt microphone activity without asking again.
-    /// Bounded on both sides of the scheduled start: early enough for someone who joins
-    /// ahead of time, short enough afterwards that a later unrelated call is not caught.
+    ///
+    /// Bounded on both sides of the scheduled start. Arming at the last minute makes the
+    /// arm active at once; arming well ahead of time defers it to shortly before the
+    /// meeting, so the intervening calls are not swept up.
     public static func window(for meeting: UpcomingMeeting, armedAt: Date) -> (Date, Date) {
-        let earliest = min(armedAt, meeting.startsAt.addingTimeInterval(-5 * 60))
-        let latest = max(
-            meeting.startsAt.addingTimeInterval(10 * 60),
-            armedAt.addingTimeInterval(10 * 60))
-        return (earliest, latest)
+        let active = max(armedAt, meeting.startsAt.addingTimeInterval(-leadIn))
+        let expires = max(meeting.startsAt.addingTimeInterval(tail), active.addingTimeInterval(tail))
+        return (active, expires)
     }
 
     public static func make(meeting: UpcomingMeeting, armedAt: Date = Date()) -> MeetingArm {
-        let (_, expires) = window(for: meeting, armedAt: armedAt)
-        return MeetingArm(meeting: meeting, armedAt: armedAt, expiresAt: expires)
+        let (active, expires) = window(for: meeting, armedAt: armedAt)
+        return MeetingArm(
+            meeting: meeting, armedAt: armedAt, activeFrom: active, expiresAt: expires)
     }
 
+    /// Whether the arm may adopt microphone activity right now.
     public func isLive(at now: Date = Date()) -> Bool {
-        now <= expiresAt
+        now >= activeFrom && now <= expiresAt
+    }
+
+    /// Whether the arm still stands as a stated intention, which is what the menu shows.
+    /// An arm can be pending - stated, but not yet listening.
+    public func isPending(at now: Date = Date()) -> Bool {
+        now < activeFrom
     }
 }
 

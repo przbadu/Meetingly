@@ -791,7 +791,9 @@ extension AppEnvironment {
             startArmedRecording(bundleID: bundleID, processObjectID: processObjectID)
         case .waitForMicrophone:
             statusMessage =
-                "Armed \"\(meeting.title)\". Recording starts when the call does."
+                newArm.isPending()
+                ? "Armed \"\(meeting.title)\". Meetingly starts watching shortly before it begins."
+                : "Armed \"\(meeting.title)\". Recording starts when the call does."
         case .cannotRecord:
             arm = nil
             errorMessage = "Meetingly can't record right now."

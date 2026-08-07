@@ -116,13 +116,36 @@ final class MeetingArmTests: XCTestCase {
         XCTAssertFalse(arm.isLive(at: now.addingTimeInterval(60 * 60)))
     }
 
-    func testArmingEarlyStillExpiresRelativeToTheScheduledStart() {
+    func testArmingEarlyDoesNotOpenAnHourLongAdoptionWindow() {
+        // The bug this guards against: arming an hour ahead used to make the arm live
+        // immediately, so any unrelated call in the intervening hour was adopted
+        // silently as if it were the meeting the user chose.
         let arm = MeetingArm.make(meeting: meeting(startsIn: 60), armedAt: now)
-        // Armed an hour ahead: the window must reach past the scheduled start, not
-        // expire before the meeting even begins.
+
+        XCTAssertFalse(arm.isLive(at: now), "an early arm must not listen yet")
+        XCTAssertTrue(arm.isPending(at: now), "but it does stand as a stated intention")
+        XCTAssertFalse(
+            arm.isLive(at: now.addingTimeInterval(30 * 60)),
+            "a call half an hour before the meeting is not the meeting")
+
+        // It wakes shortly before the scheduled start and stays live across it.
+        XCTAssertTrue(arm.isLive(at: now.addingTimeInterval(50 * 60)))
         XCTAssertTrue(arm.isLive(at: now.addingTimeInterval(60 * 60)))
         XCTAssertTrue(arm.isLive(at: now.addingTimeInterval(65 * 60)))
         XCTAssertFalse(arm.isLive(at: now.addingTimeInterval(90 * 60)))
+    }
+
+    func testArmingAtTheLastMinuteIsLiveImmediately() {
+        // Someone who arms as the meeting starts must not wait.
+        let arm = MeetingArm.make(meeting: meeting(startsIn: 1), armedAt: now)
+        XCTAssertTrue(arm.isLive(at: now))
+        XCTAssertFalse(arm.isPending(at: now))
+    }
+
+    func testArmingAfterTheMeetingStartedIsLiveImmediatelyAndStillExpires() {
+        let arm = MeetingArm.make(meeting: meeting(startsIn: -5), armedAt: now)
+        XCTAssertTrue(arm.isLive(at: now))
+        XCTAssertFalse(arm.isLive(at: now.addingTimeInterval(30 * 60)))
     }
 
     func testAdoptionOnlyHappensWhileTheArmIsLive() {
@@ -136,6 +159,15 @@ final class MeetingArmTests: XCTestCase {
                 arm: arm, bundleID: "us.zoom.xos", policy: DetectionPolicy(),
                 now: now.addingTimeInterval(3600)),
             "an expired arm must not silently adopt a later call")
+    }
+
+    func testAPendingArmDoesNotAdopt() {
+        // Armed well ahead of time: the intention stands, but a call happening now is
+        // not the meeting it was armed for.
+        let arm = MeetingArm.make(meeting: meeting(startsIn: 120), armedAt: now)
+        XCTAssertFalse(
+            ArmResolver.shouldAdopt(
+                arm: arm, bundleID: "us.zoom.xos", policy: DetectionPolicy(), now: now))
     }
 
     func testNoArmMeansNoAdoption() {
