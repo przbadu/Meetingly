@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Meetingly</string>
+	<key>CFBundleDisplayName</key>
+	<string>Meetingly</string>
+	<key>CFBundleExecutable</key>
+	<string>Meetingly</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.meetingly.app</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__SHORT_VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD_VERSION__</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.4</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Meetingly is open source. Your meetings stay on your Mac.</string>
+
+	<!-- FR-50: a menu bar app, with no Dock icon until a window opens. -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+
+	<!-- PRD Section 11: exactly two core permissions and two optional ones.
+	     Meetingly never requests Screen Recording, Accessibility, Input
+	     Monitoring, Contacts, Location, or Full Disk Access. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Meetingly records your side of the conversation so it appears in the transcript. The audio never leaves this Mac.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Meetingly captures the audio your meeting app is playing so the other participants appear in the transcript. It taps only that app, and the audio never leaves this Mac.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Meetingly can title meetings after the matching calendar event and include attendee names in summaries. This is optional and calendar data never leaves this Mac.</string>
+
+	<key>CFBundleDocumentTypes</key>
+	<array/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+
+	<!-- FR-54: the signed update feed. Update checks can be disabled in Settings. -->
+	<key>MeetinglyFeedURL</key>
+	<string>https://meetingly.app/appcast.xml</string>
+	<key>MeetinglyUpdatePublicKey</key>
+	<string></string>
+</dict>
+</plist>

@@ -1,0 +1,7 @@
+.build/
+dist/
+*.dmg
+*.private
+meetingly-update-key.private
+.DS_Store
+*.xcuserdatad

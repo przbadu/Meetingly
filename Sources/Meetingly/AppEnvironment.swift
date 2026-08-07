@@ -1,0 +1,604 @@
+import Combine
+import Foundation
+import MeetinglyCore
+import SwiftUI
+
+/// The single object the whole UI observes. It owns the coordinator, mirrors its
+/// callbacks onto the main actor as published state, and holds the app-wide services.
+@MainActor
+final class AppEnvironment: ObservableObject {
+    static let shared = AppEnvironment()
+
+    let store: MeetingStore
+    let preferences: Preferences
+    let secrets: SecretStore
+    let coordinator: RecordingCoordinator
+    let spotlight: SpotlightIndexer
+    let notifications: NotificationCenterService
+    let detector: MeetingDetector
+    let calendar: CalendarService
+
+    // MARK: - Published state
+
+    @Published private(set) var captureState: CaptureState = .idle
+    @Published private(set) var activeMeeting: Meeting?
+    @Published private(set) var elapsedMS: Int = 0
+    @Published private(set) var inputLevel: Float = 0
+    @Published private(set) var liveSegments: [Segment] = []
+    @Published private(set) var provisional: [Channel: String] = [:]
+    @Published private(set) var warnings: [String] = []
+    @Published var statusMessage: String?
+    @Published var errorMessage: String?
+
+    @Published private(set) var meetings: [Meeting] = []
+    @Published private(set) var modelState: ModelState = .unknown
+    @Published private(set) var modelProgress: Double = 0
+    @Published private(set) var summarizingMeetingID: String?
+    @Published private(set) var summaryProgress: SummarizationProgress?
+
+    /// A detected meeting the user has not answered yet (FR-2, FR-3).
+    @Published var pendingDetection: PendingDetection?
+    /// A remote host awaiting the FR-32 consent sheet.
+    @Published var pendingConsentHost: String?
+    @Published var pendingConsentMeetingID: String?
+
+    @Published var capability: CaptureCapability = CaptureCapability(
+        microphone: .notDetermined, systemAudio: .notDetermined)
+
+    enum ModelState: Equatable {
+        case unknown
+        case missing
+        case downloading
+        case ready
+    }
+
+    struct PendingDetection: Identifiable, Equatable {
+        let id = UUID()
+        var bundleID: String
+        var appName: String
+        var processObjectID: UInt32
+        var detectedAt: Date
+    }
+
+    // MARK: - Init
+
+    private var promptTimeoutTask: Task<Void, Never>?
+    private var maintenanceTimer: Timer?
+    private var noteRowID: Int64?
+
+    private init() {
+        try? AppPaths.createDirectories()
+
+        let preferences = Preferences(store: UserDefaults.standard)
+        self.preferences = preferences
+        self.secrets = KeychainSecretStore.shared
+
+        let store: MeetingStore
+        do {
+            store = try MeetingStore(url: AppPaths.databaseURL)
+        } catch {
+            // A corrupt database must not brick the app: fall back to a fresh file and
+            // keep the old one aside for the user.
+            Log.error(.storage, "database open failed: \(error)")
+            let backup = AppPaths.supportDirectory
+                .appendingPathComponent("meetingly-corrupt-\(Int(Date().timeIntervalSince1970)).sqlite")
+            try? FileManager.default.moveItem(at: AppPaths.databaseURL, to: backup)
+            store = try! MeetingStore(url: AppPaths.databaseURL)
+        }
+        self.store = store
+
+        self.spotlight = SpotlightIndexer(enabled: preferences.spotlightIndexingEnabled)
+        self.notifications = NotificationCenterService()
+        self.calendar = CalendarService()
+
+        let engineProvider: @Sendable () async throws -> any TranscriptionEngine = {
+            await EngineFactory.make(engineID: preferences.transcriptionEngineID)
+        }
+
+        self.coordinator = RecordingCoordinator(
+            store: store,
+            preferences: preferences,
+            secrets: KeychainSecretStore.shared,
+            engineProvider: engineProvider)
+
+        self.detector = MeetingDetector(
+            policy: DetectionPolicy(preferences: preferences),
+            debounceSeconds: preferences.detectionDebounceSeconds,
+            graceSeconds: preferences.endGracePeriodSeconds)
+
+        wireUp()
+    }
+
+    private func wireUp() {
+        let spotlight = self.spotlight
+        store.onMeetingChanged = { bundle in spotlight.index(bundle) }
+        store.onMeetingDeleted = { id in spotlight.remove(meetingID: id) }
+
+        coordinator.onStateChange = { [weak self] state, meeting in
+            Task { @MainActor in
+                self?.captureState = state
+                self?.activeMeeting = meeting
+                if state == .idle {
+                    self?.elapsedMS = 0
+                    self?.inputLevel = 0
+                    self?.liveSegments = []
+                    self?.provisional = [:]
+                    self?.warnings = []
+                    self?.noteRowID = nil
+                }
+            }
+        }
+        coordinator.onElapsed = { [weak self] elapsed in
+            Task { @MainActor in self?.elapsedMS = elapsed }
+        }
+        coordinator.onLevel = { [weak self] level in
+            Task { @MainActor in self?.inputLevel = level }
+        }
+        coordinator.onLiveTranscript = { [weak self] committed, provisional in
+            Task { @MainActor in
+                self?.liveSegments.append(contentsOf: committed)
+                self?.provisional = provisional
+            }
+        }
+        coordinator.onWarning = { [weak self] warning in
+            Task { @MainActor in
+                guard let self, !self.warnings.contains(warning) else { return }
+                self.warnings.append(warning)
+            }
+        }
+        coordinator.onError = { [weak self] message in
+            Task { @MainActor in self?.errorMessage = message }
+        }
+        coordinator.onMeetingReady = { [weak self] meetingID in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshMeetings()
+                let title = (try? self.store.meeting(id: meetingID))??.title ?? "Meeting"
+                self.notifications.postTranscriptReady(meetingID: meetingID, title: title)
+            }
+        }
+
+        detector.onEvent = { [weak self] event in
+            Task { @MainActor in self?.handle(event) }
+        }
+
+        preferences.onChange = { [weak self] key in
+            Task { @MainActor in self?.preferencesChanged(key) }
+        }
+
+        Task {
+            await coordinator.summarizationService.setHandlers(
+                onCompleted: { [weak self] meetingID in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.summarizingMeetingID = nil
+                        self.summaryProgress = nil
+                        self.refreshMeetings()
+                        let title = (try? self.store.meeting(id: meetingID))?.title ?? "Meeting"
+                        self.notifications.postSummaryReady(meetingID: meetingID, title: title)
+                    }
+                },
+                onFailed: { [weak self] _, message in
+                    Task { @MainActor in
+                        self?.summarizingMeetingID = nil
+                        self?.summaryProgress = nil
+                        self?.statusMessage = message
+                        self?.refreshMeetings()
+                    }
+                },
+                onProgress: { [weak self] meetingID, progress in
+                    Task { @MainActor in
+                        self?.summarizingMeetingID = meetingID
+                        self?.summaryProgress = progress
+                    }
+                },
+                onConsentRequired: { [weak self] meetingID, host in
+                    Task { @MainActor in
+                        self?.pendingConsentMeetingID = meetingID
+                        self?.pendingConsentHost = host
+                    }
+                })
+            await coordinator.transcriptionService.setHandlers(
+                onTranscribed: { [weak self] _ in
+                    Task { @MainActor in self?.refreshMeetings() }
+                },
+                onFailed: { [weak self] _, message in
+                    Task { @MainActor in
+                        self?.statusMessage = "Transcription failed: \(message)"
+                        self?.refreshMeetings()
+                    }
+                })
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        refreshMeetings()
+        refreshCapability()
+
+        let recovered = coordinator.recoverInterruptedRecordings()
+        if !recovered.isEmpty {
+            statusMessage =
+                "Recovered \(recovered.count) interrupted recording\(recovered.count == 1 ? "" : "s")."
+            notifications.postRecovered(count: recovered.count)
+        }
+
+        coordinator.drainQueues()
+        coordinator.runMaintenance()
+        refreshModelState()
+
+        if preferences.detectionEnabled { detector.start() }
+
+        // FR-46: a daily maintenance pass for the retention policy.
+        maintenanceTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.coordinator.runMaintenance() }
+        }
+
+        if preferences.spotlightIndexingEnabled {
+            Task.detached(priority: .utility) { [store, spotlight] in
+                for meeting in (try? store.allMeetings()) ?? [] {
+                    if let bundle = try? store.bundle(meetingId: meeting.id) { spotlight.index(bundle) }
+                }
+            }
+        }
+    }
+
+    func shutdown() {
+        detector.stop()
+        maintenanceTimer?.invalidate()
+        if coordinator.isRecording { try? coordinator.stopRecording() }
+    }
+
+    // MARK: - Detection handling
+
+    private func handle(_ event: DetectionEvent) {
+        switch event {
+        case .meetingStarted(let bundleID, let appName, let processObjectID):
+            guard !coordinator.isRecording else {
+                // FR-7: one recording at a time; the prompt still appears so the user can
+                // choose, but starting it requires stopping the current recording.
+                presentPrompt(bundleID: bundleID, appName: appName, processObjectID: processObjectID)
+                return
+            }
+            presentPrompt(bundleID: bundleID, appName: appName, processObjectID: processObjectID)
+
+        case .meetingEnded(let bundleID):
+            guard coordinator.isRecording,
+                coordinator.currentMeeting?.sourceApp == bundleID
+            else {
+                if pendingDetection?.bundleID == bundleID { pendingDetection = nil }
+                return
+            }
+            stopRecording(reason: "\(DetectionPolicy.displayName(for: bundleID)) ended")
+
+        case .meetingSwitched(let from, _, let appName, let processObjectID):
+            if coordinator.isRecording, coordinator.currentMeeting?.sourceApp == from {
+                stopRecording(reason: "\(DetectionPolicy.displayName(for: from)) ended")
+            }
+            presentPrompt(
+                bundleID: DetectionPolicy.knownMeetingApps.first { $0.value == appName }?.key ?? appName,
+                appName: appName,
+                processObjectID: processObjectID)
+        }
+    }
+
+    private func presentPrompt(bundleID: String, appName: String, processObjectID: UInt32) {
+        let detection = PendingDetection(
+            bundleID: bundleID, appName: appName, processObjectID: processObjectID,
+            detectedAt: Date())
+        pendingDetection = detection
+        notifications.postMeetingDetected(appName: appName, detectionID: detection.id.uuidString)
+
+        // FR-3: the prompt auto-dismisses after 60 seconds; the menu bar keeps offering it.
+        promptTimeoutTask?.cancel()
+        promptTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.pendingDetection?.id == detection.id else { return }
+                self.notifications.withdrawMeetingDetected(detectionID: detection.id.uuidString)
+            }
+        }
+    }
+
+    func dismissDetection() {
+        // FR-2: Dismiss records nothing and creates no meeting entry.
+        if let id = pendingDetection?.id.uuidString {
+            notifications.withdrawMeetingDetected(detectionID: id)
+        }
+        pendingDetection = nil
+        promptTimeoutTask?.cancel()
+    }
+
+    // MARK: - Recording control
+
+    /// Section 12: the consent disclosure must be acknowledged before recording is possible.
+    var canRecord: Bool {
+        preferences.hasAcknowledgedConsentDisclosure && capability.canRecord
+    }
+
+    func startRecording(from detection: PendingDetection? = nil) {
+        let detection = detection ?? pendingDetection
+        dismissDetection()
+
+        guard canRecord else {
+            errorMessage =
+                preferences.hasAcknowledgedConsentDisclosure
+                ? "Meetingly can't record: neither Microphone nor System Audio Recording is available."
+                : "Please finish setup first - Meetingly needs you to acknowledge the recording disclosure."
+            return
+        }
+
+        if coordinator.isRecording { try? coordinator.stopRecording() }
+
+        // FR-12: warn on low disk before starting rather than failing mid-meeting.
+        if DiskSpace.availableBytes() < DiskSpace.recordingWarningThreshold {
+            statusMessage = "Low disk space - Meetingly will stop recording if the disk fills up."
+        }
+
+        let target: CaptureTarget
+        if let detection {
+            target = CaptureTarget(
+                processObjectID: detection.processObjectID,
+                bundleID: detection.bundleID,
+                appName: detection.appName)
+            detector.adopt(bundleID: detection.bundleID)
+        } else {
+            // FR-4: manual start with no detection taps whatever is playing audio.
+            let candidate = AudioProcesses.usingInput().first {
+                DetectionPolicy(preferences: preferences).decide(bundleID: $0.bundleID).shouldPrompt
+            }
+            if let candidate {
+                target = CaptureTarget(
+                    processObjectID: candidate.id,
+                    bundleID: candidate.bundleID,
+                    appName: DetectionPolicy.displayName(for: candidate.bundleID))
+                detector.adopt(bundleID: candidate.bundleID)
+            } else {
+                target = CaptureTarget.system
+            }
+        }
+
+        // FR-8: title from the calendar when the user enabled it.
+        var title: String?
+        var eventID: String?
+        var attendees: [String] = []
+        if preferences.calendarTitlingEnabled, let match = calendar.currentEvent() {
+            title = match.title
+            eventID = match.identifier
+            attendees = match.attendees
+        }
+
+        do {
+            let meeting = try coordinator.startRecording(
+                .init(target: target, title: title, calendarEventID: eventID, attendees: attendees))
+            activeMeeting = meeting
+            captureState = .recording
+            warnings = coordinator.currentWarnings
+            NotesPanelController.shared.show()
+
+            // Section 12: the optional courtesy notice, one keystroke from the meeting chat.
+            if preferences.courtesyNoticeEnabled {
+                Clipboard.copy(preferences.courtesyNoticeText)
+                statusMessage = "Recording notice copied - paste it into the meeting chat."
+            }
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Recording could not start."
+        }
+    }
+
+    func stopRecording(reason: String? = nil) {
+        guard coordinator.isRecording else { return }
+        _ = try? coordinator.stopRecording()
+        captureState = .idle
+        NotesPanelController.shared.hide()
+        if let reason {
+            statusMessage = "\(reason) - recording stopped."
+            notifications.postRecordingStopped(reason: reason)
+        }
+        refreshMeetings()
+    }
+
+    func togglePauseResume() {
+        switch captureState {
+        case .recording: coordinator.pause()
+        case .paused: try? coordinator.resume()
+        default: break
+        }
+    }
+
+    func discardRecording() {
+        coordinator.discardRecording()
+        NotesPanelController.shared.hide()
+        refreshMeetings()
+    }
+
+    func toggleRecording() {
+        if coordinator.isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    // MARK: - Notes & highlights
+
+    func saveLiveNote(_ text: String) {
+        guard coordinator.isRecording else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        noteRowID = try? coordinator.upsertLiveNote(id: noteRowID, text: trimmed)
+    }
+
+    /// A blank line in the notes field starts a new timestamped note.
+    func commitNoteAnchor() {
+        noteRowID = nil
+    }
+
+    func addHighlight() {
+        guard let highlight = try? coordinator.addHighlight(), highlight != nil else { return }
+        statusMessage = "Highlighted \(TimeFormat.clock(elapsedMS))"
+    }
+
+    // MARK: - Library
+
+    func refreshMeetings() {
+        meetings = (try? store.allMeetings()) ?? []
+    }
+
+    func deleteMeeting(_ id: String) {
+        try? store.deleteMeeting(id: id)
+        refreshMeetings()
+    }
+
+    func retrySummary(_ meetingID: String) {
+        Task {
+            _ = await coordinator.summarizationService.summarize(meetingID: meetingID)
+            await MainActor.run { self.refreshMeetings() }
+        }
+    }
+
+    func regenerateSummary(_ meetingID: String) {
+        retrySummary(meetingID)
+    }
+
+    func retranscribe(_ meetingID: String) {
+        Task {
+            try? store.updateMeeting(id: meetingID) { $0.transcriptionStatus = .pending }
+            await coordinator.transcriptionService.processQueue()
+            if preferences.isSummarizationConfigured {
+                _ = await coordinator.summarizationService.summarize(meetingID: meetingID)
+            }
+            await MainActor.run { self.refreshMeetings() }
+        }
+    }
+
+    func grantConsentAndSummarize() {
+        guard let host = pendingConsentHost, let meetingID = pendingConsentMeetingID else { return }
+        pendingConsentHost = nil
+        pendingConsentMeetingID = nil
+        Task {
+            await coordinator.summarizationService.grantConsent(host: host)
+            _ = await coordinator.summarizationService.summarize(meetingID: meetingID)
+            await MainActor.run { self.refreshMeetings() }
+        }
+    }
+
+    func declineConsent() {
+        // FR-32: declining aborts the send and leaves the meeting unsummarized.
+        pendingConsentHost = nil
+        pendingConsentMeetingID = nil
+    }
+
+    // MARK: - Model management
+
+    func refreshModelState() {
+        let engineID = preferences.transcriptionEngineID
+        Task {
+            let engine = await EngineFactory.make(engineID: engineID)
+            let available = await engine.isAvailable
+            await MainActor.run { self.modelState = available ? .ready : .missing }
+        }
+    }
+
+    func downloadModel() {
+        guard modelState != .downloading else { return }
+        modelState = .downloading
+        modelProgress = 0
+        Task {
+            do {
+                try await ParakeetModelInstaller().download(progress: { fraction in
+                    Task { @MainActor in self.modelProgress = fraction }
+                })
+                await MainActor.run {
+                    self.modelState = .ready
+                    self.modelProgress = 1
+                    self.statusMessage = "Transcription model ready."
+                }
+                // FR-25: queued meetings transcribe automatically once the model lands.
+                coordinator.drainQueues()
+            } catch {
+                await MainActor.run {
+                    self.modelState = .missing
+                    self.errorMessage =
+                        (error as? LocalizedError)?.errorDescription ?? "The model download failed."
+                }
+            }
+        }
+    }
+
+    func deleteModel() {
+        try? ParakeetModelInstaller().delete()
+        refreshModelState()
+    }
+
+    var modelBytesOnDisk: Int64 { ParakeetModelInstaller().installedBytes }
+
+    // MARK: - Permissions
+
+    func refreshCapability() {
+        capability = CaptureCapability.current()
+    }
+
+    func requestMicrophone() async {
+        _ = await Permissions.requestMicrophone()
+        refreshCapability()
+    }
+
+    func requestSystemAudio() {
+        _ = Permissions.requestSystemAudio()
+        refreshCapability()
+    }
+
+    // MARK: - Preference reactions
+
+    private func preferencesChanged(_ key: String) {
+        switch key {
+        case Preferences.Keys.detectionEnabled,
+            Preferences.Keys.neverAskApps,
+            Preferences.Keys.extraDenylist,
+            Preferences.Keys.denylistExceptions,
+            Preferences.Keys.endGrace,
+            Preferences.Keys.detectionDebounce:
+            if preferences.detectionEnabled {
+                detector.updatePolicy(
+                    DetectionPolicy(preferences: preferences),
+                    debounceSeconds: preferences.detectionDebounceSeconds,
+                    graceSeconds: preferences.endGracePeriodSeconds)
+                detector.start()
+            } else {
+                detector.stop()
+            }
+        case Preferences.Keys.spotlight:
+            spotlight.enabled = preferences.spotlightIndexingEnabled
+            if preferences.spotlightIndexingEnabled {
+                Task.detached(priority: .utility) { [store, spotlight] in
+                    for meeting in (try? store.allMeetings()) ?? [] {
+                        if let bundle = try? store.bundle(meetingId: meeting.id) { spotlight.index(bundle) }
+                    }
+                }
+            } else {
+                spotlight.removeAll()
+            }
+        case Preferences.Keys.engineID:
+            refreshModelState()
+        case Preferences.Keys.launchAtLogin:
+            LoginItem.setEnabled(preferences.launchAtLogin)
+        case Preferences.Keys.summaryBaseURL, Preferences.Keys.summaryModel:
+            coordinator.drainQueues()
+        default:
+            break
+        }
+    }
+}
+
+enum Clipboard {
+    static func copy(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+}
+
+import AppKit
