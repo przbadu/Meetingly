@@ -38,9 +38,20 @@ final class AppEnvironment: ObservableObject {
 
     /// A detected meeting the user has not answered yet (FR-2, FR-3).
     @Published var pendingDetection: PendingDetection?
-    /// A remote host awaiting the FR-32 consent sheet.
-    @Published var pendingConsentHost: String?
-    @Published var pendingConsentMeetingID: String?
+    /// A provider awaiting the FR-32 consent sheet. Nothing has been sent when this
+    /// is set - the request is blocked until the user decides.
+    @Published var pendingConsent: PendingConsent?
+
+    struct PendingConsent: Identifiable, Equatable {
+        let id = UUID()
+        var host: String
+        var meetingID: String
+        var reachability: ProviderProfile.Reachability
+        var model: String
+        var segmentCount: Int
+        var noteCount: Int
+        var highlightCount: Int
+    }
 
     @Published var capability: CaptureCapability = CaptureCapability(
         microphone: .notDetermined, systemAudio: .notDetermined)
@@ -193,10 +204,7 @@ final class AppEnvironment: ObservableObject {
                     }
                 },
                 onConsentRequired: { [weak self] meetingID, host in
-                    Task { @MainActor in
-                        self?.pendingConsentMeetingID = meetingID
-                        self?.pendingConsentHost = host
-                    }
+                    Task { @MainActor in self?.presentConsent(meetingID: meetingID, host: host) }
                 })
             await coordinator.transcriptionService.setHandlers(
                 onTranscribed: { [weak self] _ in
@@ -474,21 +482,56 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    /// Builds the sheet's contents from the meeting that is actually blocked, so the
+    /// counts shown are the ones that would be transmitted.
+    private func presentConsent(meetingID: String, host: String) {
+        let bundle = try? store.bundle(meetingId: meetingID)
+        let profile = ProviderProfile(
+            baseURL: preferences.summarizationBaseURL, model: preferences.summarizationModel)
+        pendingConsent = PendingConsent(
+            host: host,
+            meetingID: meetingID,
+            reachability: profile.reachability,
+            model: preferences.summarizationModel,
+            segmentCount: bundle?.segments.count ?? 0,
+            noteCount: bundle?.notes.count ?? 0,
+            highlightCount: bundle?.highlights.count ?? 0)
+    }
+
     func grantConsentAndSummarize() {
-        guard let host = pendingConsentHost, let meetingID = pendingConsentMeetingID else { return }
-        pendingConsentHost = nil
-        pendingConsentMeetingID = nil
+        guard let pending = pendingConsent else { return }
+        pendingConsent = nil
         Task {
-            await coordinator.summarizationService.grantConsent(host: host)
-            _ = await coordinator.summarizationService.summarize(meetingID: meetingID)
+            await coordinator.summarizationService.grantConsent(host: pending.host)
+            _ = await coordinator.summarizationService.summarize(meetingID: pending.meetingID)
             await MainActor.run { self.refreshMeetings() }
         }
     }
 
     func declineConsent() {
         // FR-32: declining aborts the send and leaves the meeting unsummarized.
-        pendingConsentHost = nil
-        pendingConsentMeetingID = nil
+        pendingConsent = nil
+    }
+
+    /// Lets Settings approve the configured endpoint up front, so the first meeting
+    /// is not the moment the user discovers the gate.
+    func trustConfiguredEndpoint() {
+        let profile = ProviderProfile(
+            baseURL: preferences.summarizationBaseURL, model: preferences.summarizationModel)
+        guard let host = profile.host else { return }
+        Task {
+            await coordinator.summarizationService.grantConsent(host: host)
+            await MainActor.run { self.objectWillChange.send() }
+            coordinator.drainQueues()
+        }
+    }
+
+    func isConfiguredEndpointTrusted() -> Bool {
+        let profile = ProviderProfile(
+            baseURL: preferences.summarizationBaseURL, model: preferences.summarizationModel)
+        guard profile.requiresConsent else { return true }
+        guard let host = profile.host else { return false }
+        return preferences.consentedRemoteHosts.contains(host)
     }
 
     // MARK: - Model management

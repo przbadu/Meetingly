@@ -265,6 +265,55 @@ final class PipelineTests: XCTestCase {
         XCTAssertGreaterThan(client.calls.count, 0)
     }
 
+    func testALanProviderIsGatedAndThenUnblockedByConsent() async throws {
+        // The case that actually bit: a model server on the user's own network was
+        // gated correctly but had no way to be approved.
+        let store = try MeetingStore.inMemory()
+        let preferences = Preferences(store: InMemoryKeyValueStore())
+        preferences.summarizationBaseURL = "http://192.168.1.70:13305/v1"
+        preferences.summarizationModel = "Qwen3.6-35B-A3B-GGUF"
+
+        let client = StubChatClient(reduceJSON: TestFixtures.sampleSummaryJSON)
+        let service = SummarizationService(
+            store: store, preferences: preferences, secrets: InMemorySecretStore(), client: client)
+
+        var meeting = TestFixtures.meeting()
+        meeting.summaryStatus = .pending
+        try store.save(meeting)
+        try store.appendSegments(
+            meetingId: meeting.id, segments: TestFixtures.segments(meetingID: meeting.id, count: 3))
+
+        let blocked = await service.summarize(meetingID: meeting.id)
+        XCTAssertFalse(blocked)
+        XCTAssertEqual(client.calls.count, 0, "nothing may be sent before approval")
+
+        await service.grantConsent(host: "192.168.1.70")
+        let allowed = await service.summarize(meetingID: meeting.id)
+
+        XCTAssertTrue(allowed)
+        XCTAssertEqual(try store.meeting(id: meeting.id)?.summaryStatus, .complete)
+        XCTAssertNil(try store.meeting(id: meeting.id)?.summaryError)
+    }
+
+    func testConsentCanBeRevoked() async throws {
+        let store = try MeetingStore.inMemory()
+        let preferences = Preferences(store: InMemoryKeyValueStore())
+        preferences.summarizationBaseURL = "http://192.168.1.70:13305/v1"
+        preferences.summarizationModel = "m"
+        let service = SummarizationService(
+            store: store, preferences: preferences, secrets: InMemorySecretStore(),
+            client: StubChatClient(reduceJSON: TestFixtures.sampleSummaryJSON))
+
+        let profile = ProviderProfile(baseURL: preferences.summarizationBaseURL, model: "m")
+        await service.grantConsent(host: "192.168.1.70")
+        var trusted = await service.isHostConsented(profile)
+        XCTAssertTrue(trusted)
+
+        await service.revokeConsent(host: "192.168.1.70")
+        trusted = await service.isHostConsented(profile)
+        XCTAssertFalse(trusted)
+    }
+
     func testLocalProviderNeedsNoConsentStep() async throws {
         let store = try MeetingStore.inMemory()
         let preferences = Preferences(store: InMemoryKeyValueStore())

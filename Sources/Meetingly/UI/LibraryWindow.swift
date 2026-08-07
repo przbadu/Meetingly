@@ -156,6 +156,21 @@ struct LibraryView: View {
         .frame(minWidth: 760, minHeight: 460)
         .onAppear { model.reload() }
         .onReceive(environment.$meetings) { _ in model.reload() }
+        // FR-32: the one moment meeting content is about to leave the Mac.
+        .sheet(item: $environment.pendingConsent) { pending in
+            ConsentSheet(
+                host: pending.host,
+                reachability: pending.reachability,
+                model: pending.model,
+                segmentCount: pending.segmentCount,
+                noteCount: pending.noteCount,
+                highlightCount: pending.highlightCount,
+                onAllow: {
+                    environment.grantConsentAndSummarize()
+                    model.reload()
+                },
+                onDecline: { environment.declineConsent() })
+        }
     }
 
     private var sidebar: some View {

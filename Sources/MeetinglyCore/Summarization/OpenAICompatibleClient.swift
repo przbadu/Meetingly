@@ -31,12 +31,47 @@ public struct ProviderProfile: Sendable, Equatable {
         URL(string: normalizedBaseURL)?.host
     }
 
-    /// FR-32: only non-localhost hosts require an explicit consent step.
-    public var isLocal: Bool {
-        guard let host = host?.lowercased() else { return false }
-        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0"
-            || host.hasSuffix(".local")
+    /// Where a provider actually lives, which decides both whether consent is needed
+    /// (FR-32) and what the consent sheet can honestly claim.
+    public enum Reachability: Sendable, Equatable {
+        /// This Mac. Nothing leaves the machine.
+        case loopback
+        /// Another machine on the user's own network - a home server or a second Mac
+        /// running Ollama. Content leaves this Mac but not the user's network.
+        case privateNetwork
+        /// A host on the internet, under someone else's terms.
+        case internet
     }
+
+    public var reachability: Reachability {
+        guard let host = host?.lowercased() else { return .internet }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" {
+            return .loopback
+        }
+        if host.hasPrefix("127.") { return .loopback }
+        if Self.isPrivateAddress(host) || host.hasSuffix(".local") { return .privateNetwork }
+        return .internet
+    }
+
+    /// RFC 1918 and link-local ranges - the addresses a LAN model server lives at.
+    static func isPrivateAddress(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _): return true
+        case (192, 168): return true
+        case (169, 254): return true
+        case (172, let second) where (16...31).contains(second): return true
+        default: return false
+        }
+    }
+
+    /// True only when the provider runs on this Mac.
+    public var isLocal: Bool { reachability == .loopback }
+
+    /// FR-32: anything that is not this Mac needs explicit consent before meeting
+    /// content is sent, because content genuinely leaves the machine either way.
+    public var requiresConsent: Bool { reachability != .loopback }
 }
 
 public enum ProviderPreset: String, CaseIterable, Sendable {

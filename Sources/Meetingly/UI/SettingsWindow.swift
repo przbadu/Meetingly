@@ -492,11 +492,29 @@ struct SummarizationPane: View {
                         .settingsCaption()
                 }
 
-                if !ProviderProfile(baseURL: baseURL, model: modelName).isLocal, !baseURL.isEmpty {
-                    BannerView(
-                        text:
-                            "This is a remote provider. Before the first summary is sent, Meetingly will ask you to confirm exactly what leaves your Mac: the transcript, your notes, and your highlights.",
-                        kind: .info)
+                let profile = ProviderProfile(baseURL: baseURL, model: modelName)
+                if profile.requiresConsent, !baseURL.isEmpty {
+                    if environment.isConfiguredEndpointTrusted() {
+                        Label(
+                            "Approved to receive transcripts and notes: \(profile.host ?? baseURL)",
+                            systemImage: "checkmark.shield.fill"
+                        )
+                        .foregroundStyle(.green)
+                        .font(.system(size: 12))
+                        Button("Revoke approval") {
+                            guard let host = profile.host else { return }
+                            Task {
+                                await environment.coordinator.summarizationService
+                                    .revokeConsent(host: host)
+                                await MainActor.run { environment.objectWillChange.send() }
+                            }
+                        }
+                    } else {
+                        BannerView(text: consentNotice(profile), kind: .info)
+                        Button("Allow sending meetings to \(profile.host ?? baseURL)") {
+                            environment.trustConfiguredEndpoint()
+                        }
+                    }
                 }
             }
 
@@ -547,6 +565,17 @@ struct SummarizationPane: View {
             preset =
                 ProviderPreset.allCases.first { $0.baseURL == baseURL && !$0.baseURL.isEmpty } ?? .custom
             if baseURL.isEmpty { autodetectLocalProvider() }
+        }
+    }
+
+    private func consentNotice(_ profile: ProviderProfile) -> String {
+        switch profile.reachability {
+        case .loopback:
+            return ""
+        case .privateNetwork:
+            return "This provider runs on another machine on your network, so meeting content leaves this Mac to reach it. Meetingly will ask before the first send - you can approve it now instead."
+        case .internet:
+            return "This provider is on the internet. Before the first summary is sent, Meetingly will ask you to confirm exactly what leaves your Mac: the transcript, your notes, and your highlights. The audio never leaves."
         }
     }
 

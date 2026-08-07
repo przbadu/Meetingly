@@ -57,11 +57,24 @@ public actor SummarizationService {
             contextTokens: preferences.summarizationContextTokens)
     }
 
-    /// FR-32: a non-local host must be on the consented list before any content is sent.
+    /// FR-32: any host that is not this Mac must be on the consented list before a
+    /// single byte of meeting content is sent.
     public func consentSatisfied(for profile: ProviderProfile) -> Bool {
-        if profile.isLocal { return true }
+        guard profile.requiresConsent else { return true }
         guard let host = profile.host else { return false }
         return preferences.consentedRemoteHosts.contains(host)
+    }
+
+    /// Whether the user has already approved this host, so the UI can offer to grant
+    /// consent up front instead of waiting for a meeting to be blocked.
+    public func isHostConsented(_ profile: ProviderProfile) -> Bool {
+        guard profile.requiresConsent else { return true }
+        guard let host = profile.host else { return false }
+        return preferences.consentedRemoteHosts.contains(host)
+    }
+
+    public func revokeConsent(host: String) {
+        preferences.consentedRemoteHosts = preferences.consentedRemoteHosts.filter { $0 != host }
     }
 
     public func grantConsent(host: String) {
@@ -95,7 +108,8 @@ public actor SummarizationService {
             let host = profile.host ?? profile.baseURL
             try? store.updateMeeting(id: meetingID) {
                 $0.summaryStatus = .pending
-                $0.summaryError = "Waiting for your consent to send this meeting to \(host)."
+                $0.summaryError =
+                    "Waiting for your approval to send this meeting to \(host)."
             }
             onConsentRequired?(meetingID, host)
             return false

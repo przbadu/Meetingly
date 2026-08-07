@@ -208,7 +208,15 @@ enum SelfTest {
                 let profile = await service.currentProfile()
                 line("provider", profile?.normalizedBaseURL ?? "?")
                 line("model", profile?.model ?? "?")
-                line("local provider", "\(profile?.isLocal ?? false)")
+                line("location", "\(profile?.reachability ?? .internet)")
+
+                // FR-32 gates any host that is not this Mac. Passing --provider is an
+                // explicit instruction to use that host, so the harness records the
+                // consent the UI would otherwise collect - and reports that it did.
+                if let profile, profile.requiresConsent, let host = profile.host {
+                    await service.grantConsent(host: host)
+                    line("consent", "granted for \(host) (--provider was explicit)")
+                }
 
                 let started = Date()
                 let succeeded = await service.summarize(meetingID: meetingID)

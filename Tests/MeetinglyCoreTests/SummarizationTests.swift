@@ -369,6 +369,45 @@ final class ProviderProfileTests: XCTestCase {
         XCTAssertFalse(ProviderProfile(baseURL: "https://api.openai.com/v1", model: "m").isLocal)
     }
 
+    func testAddressesAreClassifiedByWhereTheyActuallyLive() {
+        // A model server on the user's LAN is neither "this Mac" nor a cloud vendor,
+        // and the consent copy has to be able to say which it is.
+        func reach(_ url: String) -> ProviderProfile.Reachability {
+            ProviderProfile(baseURL: url, model: "m").reachability
+        }
+
+        XCTAssertEqual(reach("http://localhost:11434/v1"), .loopback)
+        XCTAssertEqual(reach("http://127.0.0.1:1234/v1"), .loopback)
+
+        // RFC 1918 ranges - a second Mac or a home server running the model.
+        XCTAssertEqual(reach("http://192.168.1.70:13305/v1"), .privateNetwork)
+        XCTAssertEqual(reach("http://10.0.0.5:8080/v1"), .privateNetwork)
+        XCTAssertEqual(reach("http://172.16.4.2:8080/v1"), .privateNetwork)
+        XCTAssertEqual(reach("http://172.31.255.1:8080/v1"), .privateNetwork)
+        XCTAssertEqual(reach("http://studio.local:1234/v1"), .privateNetwork)
+
+        // Just outside the private ranges, so these are ordinary internet hosts.
+        XCTAssertEqual(reach("http://172.15.0.1:8080/v1"), .internet)
+        XCTAssertEqual(reach("http://172.32.0.1:8080/v1"), .internet)
+        XCTAssertEqual(reach("http://11.0.0.1:8080/v1"), .internet)
+        XCTAssertEqual(reach("https://api.openai.com/v1"), .internet)
+    }
+
+    func testEverythingThatIsNotThisMacRequiresConsent() {
+        // FR-32: content genuinely leaves the machine for a LAN host too, so the gate
+        // applies - but only loopback is exempt.
+        XCTAssertFalse(ProviderProfile(baseURL: "http://localhost:11434/v1", model: "m").requiresConsent)
+        XCTAssertTrue(ProviderProfile(baseURL: "http://192.168.1.70:13305/v1", model: "m").requiresConsent)
+        XCTAssertTrue(ProviderProfile(baseURL: "https://api.openai.com/v1", model: "m").requiresConsent)
+    }
+
+    func testAnUnparseableEndpointIsTreatedAsRemote() {
+        // Failing closed matters here: an unrecognized URL must not skip the gate.
+        let profile = ProviderProfile(baseURL: "not a url", model: "m")
+        XCTAssertEqual(profile.reachability, .internet)
+        XCTAssertTrue(profile.requiresConsent)
+    }
+
     func testTrailingSlashIsNormalized() {
         let profile = ProviderProfile(baseURL: "http://localhost:11434/v1/", model: "m")
         XCTAssertEqual(

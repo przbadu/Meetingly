@@ -27,7 +27,19 @@ struct MeetingDetailView: View {
                     header
                     if let banner = captureBanner { BannerView(text: banner, kind: .warning) }
                     if let error = bundle.meeting.summaryError, bundle.meeting.summaryStatus != .complete {
-                        BannerView(text: error, kind: .warning)
+                        VStack(alignment: .leading, spacing: 8) {
+                            BannerView(text: error, kind: .warning)
+                            if isBlockedOnConsent {
+                                // The gate is deliberate, but it must never be a dead end.
+                                // This is derived from the current provider rather than
+                                // matched against the stored message, so meetings blocked
+                                // by an earlier version still offer the way forward.
+                                Button("Review what will be sent…") {
+                                    environment.retrySummary(bundle.meeting.id)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
                     }
                     summarySection
                     notesSection
@@ -100,6 +112,15 @@ struct MeetingDetailView: View {
 
             StatusChips(meeting: bundle.meeting)
         }
+    }
+
+    /// True when this meeting has no summary only because the configured provider has
+    /// not been approved to receive meeting content yet (FR-32).
+    private var isBlockedOnConsent: Bool {
+        guard environment.preferences.isSummarizationConfigured,
+            bundle.meeting.summaryStatus == .pending || bundle.meeting.summaryStatus == .failed
+        else { return false }
+        return !environment.isConfiguredEndpointTrusted()
     }
 
     private var captureBanner: String? {
