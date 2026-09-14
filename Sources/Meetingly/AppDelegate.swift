@@ -67,6 +67,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         environment.notifications.onOpenMeeting = { meetingID in
             Task { @MainActor in LibraryWindowController.shared.show(selecting: meetingID) }
         }
+        environment.notifications.onJoinUpcoming = { [weak self] meetingID, openLink in
+            Task { @MainActor in
+                guard let self,
+                    let meeting = self.environment.upcomingMeetings.first(where: { $0.id == meetingID })
+                else { return }
+                self.environment.armAndJoin(meeting, openLink: openLink)
+            }
+        }
 
         KeyboardShortcuts.onKeyUp(for: .toggleRecording) { [weak self] in
             Task { @MainActor in self?.environment.toggleRecording() }

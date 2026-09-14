@@ -31,6 +31,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             .sink { [weak self] _, _, _ in self?.refresh() }
             .store(in: &cancellables)
 
+        environment.$upcomingMeetings
+            .combineLatest(environment.$arm)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in self?.refresh() }
+            .store(in: &cancellables)
+
         refresh()
     }
 
@@ -187,6 +193,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             menu.addItem(notice)
         }
 
+        addUpcomingSection(to: menu)
+
         menu.addItem(.separator())
         menu.addItem(item("Meeting Library…", #selector(openLibrary), key: "l"))
 
@@ -214,6 +222,105 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(item("Quit Meetingly", #selector(quit), key: "q"))
     }
 
+    /// FR-60: a short list of what is coming up, so the app is something you open on
+    /// purpose rather than only something that interrupts.
+    private func addUpcomingSection(to menu: NSMenu) {
+        guard environment.preferences.calendarEnabled else { return }
+
+        menu.addItem(.separator())
+
+        // A pending arm is still an arm: it is shown, and cancellable, even though it
+        // is not yet listening for the microphone.
+        if let arm = environment.arm, arm.isLive() || arm.isPending() {
+            let header = NSMenuItem(
+                title: "Armed: \(arm.meeting.title)", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+
+            let waiting = NSMenuItem(
+                title: arm.isPending()
+                    ? "Starts recording from \(arm.meeting.relativeLabel())"
+                    : "Recording starts when the call does",
+                action: nil, keyEquivalent: "")
+            waiting.isEnabled = false
+            menu.addItem(waiting)
+            menu.addItem(item("Cancel", #selector(cancelArm), key: ""))
+            return
+        }
+
+        let meetings = environment.upcomingMeetings
+        let header = NSMenuItem(
+            title: environment.calendarIsStale ? "Upcoming (may be out of date)" : "Upcoming",
+            action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        guard !meetings.isEmpty else {
+            let empty = NSMenuItem(
+                title: environment.calendarProvider.authorizationStatus == .fullAccess
+                    ? "Nothing scheduled"
+                    : "Calendar access is off",
+                action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            if environment.calendarProvider.authorizationStatus != .fullAccess {
+                menu.addItem(item("Turn on calendar…", #selector(openCalendarSettings), key: ""))
+            }
+            return
+        }
+
+        for meeting in meetings.prefix(5) {
+            let entry = NSMenuItem(
+                title: "\(meeting.title) · \(meeting.relativeLabel())",
+                action: #selector(armMeeting(_:)),
+                keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = meeting.id
+
+            // The submenu carries the two distinct intents: join the call and record
+            // it, or record without opening anything - which is what the user wants
+            // when they are already in the meeting.
+            let submenu = NSMenu()
+            let joinTitle = meeting.link == nil ? "Open Invite and Record" : "Join and Record"
+            let join = NSMenuItem(title: joinTitle, action: #selector(armMeeting(_:)), keyEquivalent: "")
+            join.target = self
+            join.representedObject = meeting.id
+            submenu.addItem(join)
+
+            let recordOnly = NSMenuItem(
+                title: "Record only", action: #selector(armMeetingWithoutJoining(_:)), keyEquivalent: "")
+            recordOnly.target = self
+            recordOnly.representedObject = meeting.id
+            submenu.addItem(recordOnly)
+
+            if meeting.link != nil {
+                let openOnly = NSMenuItem(
+                    title: "Open without recording", action: #selector(openMeetingLink(_:)),
+                    keyEquivalent: "")
+                openOnly.target = self
+                openOnly.representedObject = meeting.id
+                submenu.addItem(openOnly)
+            }
+
+            if let link = meeting.link, !link.source.isHighConfidence {
+                submenu.addItem(.separator())
+                let note = NSMenuItem(
+                    title: "Link found in the invite text", action: nil, keyEquivalent: "")
+                note.isEnabled = false
+                submenu.addItem(note)
+            } else if meeting.link == nil, meeting.looksLikeCallWithoutLink {
+                submenu.addItem(.separator())
+                let note = NSMenuItem(
+                    title: "No join link found in this invite", action: nil, keyEquivalent: "")
+                note.isEnabled = false
+                submenu.addItem(note)
+            }
+
+            menu.addItem(entry)
+            menu.setSubmenu(submenu, for: entry)
+        }
+    }
+
     private func item(_ title: String, _ action: Selector, key: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
@@ -234,6 +341,32 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     @objc private func openLibrary() { LibraryWindowController.shared.show() }
     @objc private func openSettings() { SettingsWindowController.shared.show() }
     @objc private func openOnboarding() { OnboardingWindowController.shared.show() }
+    @objc private func armMeeting(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+            let meeting = environment.upcomingMeetings.first(where: { $0.id == id })
+        else { return }
+        environment.armAndJoin(meeting, openLink: true)
+    }
+
+    @objc private func armMeetingWithoutJoining(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+            let meeting = environment.upcomingMeetings.first(where: { $0.id == id })
+        else { return }
+        environment.armAndJoin(meeting, openLink: false)
+    }
+
+    @objc private func openMeetingLink(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+            let meeting = environment.upcomingMeetings.first(where: { $0.id == id })
+        else { return }
+        environment.joinWithoutRecording(meeting)
+    }
+
+    @objc private func cancelArm() { environment.cancelArm() }
+    @objc private func openCalendarSettings() {
+        SettingsWindowController.shared.show(tab: .detection)
+    }
+
     @objc private func checkForUpdates() {
         Task { await UpdateService.shared.check(userInitiated: true) }
     }

@@ -17,6 +17,8 @@ final class AppEnvironment: ObservableObject {
     let notifications: NotificationCenterService
     let detector: MeetingDetector
     let calendar: CalendarService
+    let calendarProvider: EventKitCalendarProvider
+    let calendarAwareness: CalendarAwarenessService
 
     // MARK: - Published state
 
@@ -55,6 +57,13 @@ final class AppEnvironment: ObservableObject {
 
     @Published var capability: CaptureCapability = CaptureCapability(
         microphone: .notDetermined, systemAudio: .notDetermined)
+
+    /// The upcoming calendar meetings shown in the menu bar (FR-60).
+    @Published private(set) var upcomingMeetings: [UpcomingMeeting] = []
+    /// The meeting the user armed, if any. Capture still waits for a real process to
+    /// open the microphone; the arm only records intent (FR-64).
+    @Published private(set) var arm: MeetingArm?
+    @Published private(set) var calendarIsStale = false
 
     enum ModelState: Equatable {
         case unknown
@@ -101,6 +110,10 @@ final class AppEnvironment: ObservableObject {
         self.spotlight = SpotlightIndexer(enabled: preferences.spotlightIndexingEnabled)
         self.notifications = NotificationCenterService()
         self.calendar = CalendarService()
+        let provider = EventKitCalendarProvider()
+        self.calendarProvider = provider
+        self.calendarAwareness = CalendarAwarenessService(
+            provider: provider, filter: UpcomingMeetingFilter(preferences: preferences))
 
         let engineProvider: @Sendable () async throws -> any TranscriptionEngine = {
             await EngineFactory.make(engineID: preferences.transcriptionEngineID)
@@ -238,6 +251,8 @@ final class AppEnvironment: ObservableObject {
 
         if preferences.detectionEnabled { detector.start() }
 
+        if preferences.calendarEnabled { startCalendarAwareness() }
+
         // FR-46: a daily maintenance pass for the retention policy.
         maintenanceTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.coordinator.runMaintenance() }
@@ -254,6 +269,7 @@ final class AppEnvironment: ObservableObject {
 
     func shutdown() {
         detector.stop()
+        Task { await calendarAwareness.stop() }
         maintenanceTimer?.invalidate()
         if coordinator.isRecording { try? coordinator.stopRecording() }
     }
@@ -261,6 +277,22 @@ final class AppEnvironment: ObservableObject {
     // MARK: - Detection handling
 
     private func handle(_ event: DetectionEvent) {
+        // FR-66: a live arm adopts the microphone activity it was waiting for rather
+        // than letting a second prompt appear for a meeting the user already chose.
+        switch event {
+        case .meetingStarted(let bundleID, _, let processObjectID),
+            .meetingSwitched(_, let bundleID, _, let processObjectID):
+            if !coordinator.isRecording,
+                ArmResolver.shouldAdopt(
+                    arm: arm, bundleID: bundleID, policy: DetectionPolicy(preferences: preferences))
+            {
+                startArmedRecording(bundleID: bundleID, processObjectID: processObjectID)
+                return
+            }
+        case .meetingEnded:
+            break
+        }
+
         switch event {
         case .meetingStarted(let bundleID, let appName, let processObjectID):
             guard !coordinator.isRecording else {
@@ -620,6 +652,25 @@ final class AppEnvironment: ObservableObject {
             } else {
                 detector.stop()
             }
+        case Preferences.Keys.calendarTitling:
+            if preferences.calendarEnabled {
+                Task {
+                    if await !calendarProvider.isAuthorized {
+                        _ = await calendarProvider.requestAccess()
+                    }
+                    await MainActor.run { self.startCalendarAwareness() }
+                }
+            } else {
+                stopCalendarAwareness()
+            }
+        case Preferences.Keys.calendarLookAhead,
+            Preferences.Keys.excludedCalendars,
+            Preferences.Keys.hideSoloEvents,
+            Preferences.Keys.hideDeclined:
+            Task {
+                await calendarAwareness.updateFilter(UpcomingMeetingFilter(preferences: preferences))
+                await calendarAwareness.refresh()
+            }
         case Preferences.Keys.spotlight:
             spotlight.enabled = preferences.spotlightIndexingEnabled
             if preferences.spotlightIndexingEnabled {
@@ -652,3 +703,147 @@ enum Clipboard {
 }
 
 import AppKit
+
+// MARK: - Calendar awareness (v2)
+
+extension AppEnvironment {
+
+    func startCalendarAwareness() {
+        Task {
+            await calendarAwareness.setHandlers(
+                onChange: { [weak self] meetings in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.upcomingMeetings = meetings
+                        self.calendarIsStale = await self.calendarAwareness.isStale()
+                    }
+                },
+                onImminent: { [weak self] meeting in
+                    Task { @MainActor in self?.announceImminent(meeting) }
+                })
+            await calendarAwareness.updateFilter(UpcomingMeetingFilter(preferences: preferences))
+            await calendarAwareness.start()
+        }
+    }
+
+    func stopCalendarAwareness() {
+        Task {
+            await calendarAwareness.stop()
+            await MainActor.run { self.upcomingMeetings = [] }
+        }
+    }
+
+    func refreshCalendar() {
+        Task { await calendarAwareness.refresh() }
+    }
+
+    /// FR-65: the pre-meeting offer, which arrives while the user still has attention
+    /// to spare rather than during the first ten seconds of the call.
+    private func announceImminent(_ meeting: UpcomingMeeting) {
+        guard preferences.preMeetingPromptEnabled, canRecord, !coordinator.isRecording else { return }
+        guard arm?.meeting.id != meeting.id else { return }
+        notifications.postMeetingStartingSoon(
+            title: meeting.title,
+            relative: meeting.relativeLabel(),
+            meetingID: meeting.id,
+            canJoin: meeting.link != nil)
+    }
+
+    // MARK: - Arming
+
+    /// FR-64: one deliberate action that opens the call and arms the capture.
+    ///
+    /// Arming never starts a recording on its own. If a meeting app already holds the
+    /// microphone the capture starts immediately against that process; otherwise the
+    /// arm waits, and nothing at all is captured until a real process opens the mic.
+    func armAndJoin(_ meeting: UpcomingMeeting, openLink: Bool) {
+        guard canRecord else {
+            errorMessage =
+                preferences.hasAcknowledgedConsentDisclosure
+                ? "Meetingly can't record: neither Microphone nor System Audio Recording is available."
+                : "Please finish setup first - Meetingly needs you to acknowledge the recording disclosure."
+            return
+        }
+
+        if openLink, let link = meeting.link {
+            NSWorkspace.shared.open(link.url)
+        } else if openLink {
+            // No conferencing link resolved, so the honest fallback is the invite
+            // itself rather than pretending there is something to join.
+            if let url = CalendarDeepLink.openEvent(identifier: meeting.id) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+
+        let newArm = MeetingArm.make(meeting: meeting)
+        arm = newArm
+        Task { await calendarAwareness.markAnnounced(meeting.id) }
+
+        // Resolve synchronously: if the user is already in the call, waiting for the
+        // next detection tick would leave the meeting unrecorded meanwhile.
+        let outcome = ArmResolver.resolve(
+            inputUsers: AudioProcesses.usingInput(),
+            policy: DetectionPolicy(preferences: preferences),
+            canRecord: canRecord)
+
+        switch outcome {
+        case .startNow(let bundleID, let processObjectID):
+            startArmedRecording(bundleID: bundleID, processObjectID: processObjectID)
+        case .waitForMicrophone:
+            statusMessage =
+                newArm.isPending()
+                ? "Armed \"\(meeting.title)\". Meetingly starts watching shortly before it begins."
+                : "Armed \"\(meeting.title)\". Recording starts when the call does."
+        case .cannotRecord:
+            arm = nil
+            errorMessage = "Meetingly can't record right now."
+        }
+    }
+
+    func cancelArm() {
+        arm = nil
+        statusMessage = nil
+    }
+
+    /// Starts a recording that a calendar arm is responsible for, so the meeting is
+    /// titled and attributed from the calendar rather than from the app bundle.
+    func startArmedRecording(bundleID: String, processObjectID: UInt32) {
+        guard let armed = arm else { return }
+        dismissDetection()
+
+        let target = CaptureTarget(
+            processObjectID: processObjectID,
+            bundleID: bundleID,
+            appName: DetectionPolicy.displayName(for: bundleID))
+        detector.adopt(bundleID: bundleID)
+
+        do {
+            let meeting = try coordinator.startRecording(
+                .init(
+                    target: target,
+                    title: armed.meeting.title,
+                    calendarEventID: armed.meeting.id,
+                    attendees: armed.meeting.attendeeNames))
+            activeMeeting = meeting
+            captureState = .recording
+            warnings = coordinator.currentWarnings
+            NotesPanelController.shared.show()
+            if preferences.courtesyNoticeEnabled {
+                Clipboard.copy(preferences.courtesyNoticeText)
+            }
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Recording could not start."
+        }
+        arm = nil
+    }
+
+    /// Opens a meeting's conferencing link without recording, for the case where the
+    /// user wants to join but not capture.
+    func joinWithoutRecording(_ meeting: UpcomingMeeting) {
+        if let link = meeting.link {
+            NSWorkspace.shared.open(link.url)
+        } else if let url = CalendarDeepLink.openEvent(identifier: meeting.id) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
